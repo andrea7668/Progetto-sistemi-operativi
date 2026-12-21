@@ -11,16 +11,16 @@
 
 #define MAX_SERVICES 64 // Numero massimo di servizi
 
-typedef enum {
+typedef enum{
     POLICY_ALWAYS,   // = 0
     POLICY_ON_ERROR, // = 1
     POLICY_NEVER     // = 2
-} Policy;
+}Policy;
 
-typedef enum {
+typedef enum{
     STATE_STOPPED,   // = 0
     STATE_RUNNING    // = 1
-} ServiceState;
+}ServiceState;
 
 struct Service {
     char name[64];
@@ -34,7 +34,7 @@ struct Service {
 struct Service services[MAX_SERVICES];
 int num_services = 0;
 
-int sig_pipe[2]; // [0]=read, [1]=write
+int sig_pipe[2] = {-1, -1}; // [0]=read, [1]=write
 
 void set_nonblock_cloexec(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
@@ -55,13 +55,13 @@ int start_service(struct Service *s){
         return -1;
     }
     if(s->argv[0] == NULL) {
-            return 0;
+            return -1;
         }
 
     fflush(NULL); //serve a pulire il buffer
     pid_t pid = fork();
-    
-    if (pid < 0) { 
+
+    if (pid < 0) {
         perror("fork");
         return -1;
     }else if(pid == 0){  //nel figlio
@@ -110,18 +110,18 @@ void reap_children() {
 }
 
 char *trim(char *s) {
-    /* 1. Rimuove spazi e tab iniziali */
+    if (s == NULL) return NULL;
     while (*s == ' ' || *s == '\t') {
         s++;
     }
-
-    /* 2. Rimuove spazi e tab finali */
+    if (*s == '\0') {
+        return s;
+    }
     char *end = s + strlen(s) - 1;
     while (end > s && (*end == ' ' || *end == '\t' || *end == '\r')) {
         end--;
     }
     *(end + 1) = '\0';
-
     return s;
 }
 
@@ -173,7 +173,7 @@ int load_config(const char *path) {
             }
         }
         services[num_services].argv[argc] = NULL; // Terminatore per exec
-        
+
         services[num_services].state = STATE_STOPPED;
         services[num_services].pid = -1;
         services[num_services].restarts = 0;
@@ -187,5 +187,68 @@ int load_config(const char *path) {
     }
 
     fclose(file);
+    return 0;
+}
+
+int main(int argc, char *argv[]){
+    if (argc < 2){
+        fprintf(stderr, "Uso: %s <percorso_config>\n", argv[0]);
+        return 1;
+    }
+
+    const char *config_path = argv[1];
+
+    if (load_config(config_path) != 0) {
+        fprintf(stderr, "Errore nel caricamento della configurazione: %s\n", config_path);
+        return 1;
+    }
+
+    if(pipe(sig_pipe) < 0){
+        perror("pipe");
+        return 1;
+    }
+
+    set_nonblock_cloexec(sig_pipe[0]);
+    set_nonblock_cloexec(sig_pipe[1]);
+
+    struct sigaction sa = {0};
+    sa.sa_handler = sigchld_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaddset(&sa.sa_mask, SIGTERM);
+
+    sa.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+
+    if(sigaction(SIGCHLD, &sa, NULL) < 0){
+        perror("sigaction");
+        return 1;
+    }
+
+    for (int i = 0; i < num_services; i++) {
+        if (start_service(&services[i]) < 0) {
+            fprintf(stderr, "Errore nell'avvio del servizio '%s'\n", services[i].name);
+        }
+    }
+
+    struct pollfd fd = {0};
+    fd.fd = sig_pipe[0];
+    fd.events = POLLIN;
+
+    while(1){
+        int ret = poll(&fd, 1, -1);
+        if(ret < 0){
+           if(errno == EINTR) {
+              continue;
+           }
+           perror("poll");
+           return 1;
+        }
+
+        if(fd.revents & POLLIN){
+          char buf[64];
+          while (read(fd.fd, buf, sizeof(buf)) > 0) {}
+             reap_children();
+        }
+    }
+
     return 0;
 }
