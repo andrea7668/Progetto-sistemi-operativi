@@ -12,6 +12,7 @@
 #include <stdarg.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/time.h>
 
 #define MAX_SERVICES 64 // Numero massimo di servizi
 
@@ -67,6 +68,12 @@ int log_message(const char *fmt, ...){
     va_start(args, fmt);
     va_copy(args_copy, args);
 
+    printf("[%s] ", time_buf);
+    vprintf(fmt, args);
+    printf("\n");
+    fflush(stdout);
+
+    
     if(log_file){
         fprintf(log_file, "[%s] ", time_buf);
         vfprintf(log_file, fmt, args_copy);
@@ -284,15 +291,15 @@ int setup_socket(){
 
 int find_service(char *nome){
     int i;
-    for (i = 0; i < num_services - 1; i++){
+    for (i = 0; i < num_services; i++){
         if(!strcmp(services[i].name, nome)){
-            return -1;
+            return i;
         }
     }
-    return i;
+    return -1;
 }
 
-int write_all(int fd, const char *buf, size_t len) {
+int write_all(int fd, const char *buf, size_t len){
     size_t sent = 0;
 
     while (sent < len) {
@@ -316,10 +323,185 @@ int write_all(int fd, const char *buf, size_t len) {
 }
 
 int process_command(int client_fd, char *line){
+    if (line == NULL) {
+        return -1;
+    }
+
     line[strcspn(line, "\r\n")] = '\0';
     char *cmd = trim(line);
+    char resp[256];
+
+    if (*cmd == '\0') {
+        return 0;
+    }
+
+    // Separa eventuale argomento: es. "start worker1" -> cmd="start", arg="worker1"
+    char *space = strchr(cmd, ' '); //rimuove spazi
+    char *arg = NULL;
+    if (space != NULL) {
+        *space = '\0';
+        arg = trim(space + 1);
+    }
+
+    if(strcmp(cmd, "status") == 0){
+        int i;
+        char *stato="UNKNOWN";
+        for(i=0;i<num_services;i++){
+
+                if(services[i].state == STATE_RUNNING){
+                    stato = "RUNNING";
+                }else if(services[i].state == STATE_STOPPED){
+                    stato = "STOPPED";
+                }
+                int len = snprintf(resp, sizeof(resp), "%s | PID=%d | %s | restarts=%d\n",
+                                       services[i].name,
+                                       (int)services[i].pid,
+                                       stato,
+                                       services[i].restarts);
+                int rc = write_all(client_fd, resp, len);
+                if(rc == 0){
+                    continue;
+                }else {
+                    return -1;
+                }
+        }
+    }else  if(strcmp(cmd, "start") == 0){
+        if(arg == NULL || arg[0] == '\0'){
+            const char *msg = "ERR sintassi: start <nome>\n";
+            write_all(client_fd, msg, strlen(msg));
+            return -1;
+        }
+        int idx = find_service(arg);
+        if (idx < 0 || idx >= num_services) {
+            snprintf(resp, sizeof(resp), "ERR servizio '%s' non trovato\n", arg);
+            write_all(client_fd, resp, strlen(resp));
+            return -1;
+        }else if(services[idx].state == STATE_RUNNING){
+            snprintf(resp, sizeof(resp), "servizio '%s' già in esecuzione\n", arg);
+            write_all(client_fd, resp, strlen(resp));
+            return -1;
+        }else {
+            services[idx].manual_stop = 0;
+            services[idx].pending_restart = 0;
+            int i = start_service(&services[idx]);
+            if(i == 0){
+                snprintf(resp, sizeof(resp), "servizio '%s' avviato\n", arg);
+                write_all(client_fd, resp, strlen(resp));
+            }else{
+                snprintf(resp, sizeof(resp), "ERR servizio '%s' non avviato\n", arg);
+                write_all(client_fd, resp, strlen(resp));
+                return -1;
+            }
+        }
+    }else if(strcmp(cmd, "stop") == 0){
+        if(arg == NULL || arg[0] == '\0'){
+            return -1;
+        }
+        int idx = find_service(arg);
+        if(idx == -1){
+            snprintf(resp, sizeof(resp), "ERR servizio '%s'\n", arg);
+            write_all(client_fd, resp, strlen(resp));
+            return -1;
+        }else if(services[idx].state == STATE_STOPPED){
+            snprintf(resp, sizeof(resp), "ERR servizio '%s' già fermo\n", arg);
+            write_all(client_fd, resp, strlen(resp));
+            return -1;
+        }else{
+            services[idx].manual_stop = 1;
+            services[idx].pending_restart = 0;
+            if(kill(services[idx].pid , SIGTERM) == 0){
+                snprintf(resp, sizeof(resp), "servizio '%s' eliminato\n", arg);
+                write_all(client_fd, resp, strlen(resp));
+                return 0;
+            }else if(errno == ESRCH){ //variabile dove salva gli errori(errno)
+                snprintf(resp, sizeof(resp), "servizio '%s' sta terminando\n", arg);
+                write_all(client_fd, resp, strlen(resp));
+                return 0;
+            }else{
+                services[idx].manual_stop = 0;
+                snprintf(resp, sizeof(resp), "ERR impossibile fermare '%s'\n", arg);
+                write_all(client_fd, resp, strlen(resp));
+                return -1;
+            }
+        }
+    }else if(strcmp(cmd, "restart") == 0){
+        if(arg == NULL || arg[0] == '\0'){
+            return -1;
+        }
+        int idx = find_service(arg);
+        if(idx == -1){
+            snprintf(resp, sizeof(resp), "ERR servizio '%s'\n", arg);
+            write_all(client_fd, resp, strlen(resp));
+            return -1;
+        }
+        services[idx].manual_stop = 0;
+        if(services[idx].state == STATE_RUNNING){
+            services[idx].pending_restart = 1;
+            if(kill(services[idx].pid , SIGTERM) == 0){
+                snprintf(resp, sizeof(resp), "servizio '%s' restart richiesto\n", arg);
+                write_all(client_fd, resp, strlen(resp));
+                return 0;
+            }else if(errno == ESRCH){ //variabile dove salva gli errori(errno)
+                snprintf(resp, sizeof(resp), "servizio '%s' sta terminando\n", arg);
+                write_all(client_fd, resp, strlen(resp));
+                return 0;
+            }else{
+                services[idx].manual_stop = 0;
+                services[idx].pending_restart = 0;
+                snprintf(resp, sizeof(resp), "ERR impossibile fermare '%s'\n", arg);
+                write_all(client_fd, resp, strlen(resp));
+                return -1;
+            }
+        }else if(services[idx].state == STATE_STOPPED){
+            services[idx].pending_restart = 0;
+            int p = start_service(&services[idx]);
+            if(p == 0){
+                snprintf(resp, sizeof(resp), "OK '%s'\n", arg);
+                write_all(client_fd, resp, strlen(resp));
+                return 0;
+            }else{
+                snprintf(resp, sizeof(resp), "ERR '%s'\n", arg);
+                write_all(client_fd, resp, strlen(resp));
+                return -1;
+            }
+        }
+    }else{
+        snprintf(resp, sizeof(resp), "Err '%s' comando sconosciuto\n", cmd);
+        write_all(client_fd, resp, strlen(resp));
+        return -1;
+    }
 
     return 0;
+}
+
+void handle_clients(){
+    while(1){
+        int fd = accept(listen_fd, NULL, NULL);
+        if(fd < 0){
+            if(errno==EINTR) continue;
+            if(errno==EAGAIN || errno==EWOULDBLOCK) break;
+            else{ perror("accept"); break;}
+        }else{
+            int flags = fcntl(fd, F_GETFD, 0);
+            if (flags != -1) {
+                fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+            }
+            struct timeval tv;
+            tv.tv_sec = 1;
+            tv.tv_usec = 0;
+            //timeout di lettura di 1 secondo
+            if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
+                perror("setsockopt");
+            }
+            char buff[256];
+            ssize_t n = read(fd, buff, sizeof(buff)-1);
+            if(n > 0){
+                buff[n]='\0';
+                process_command(fd, buff);
+            }
+            close(fd);
+        }
+    }
 }
 
 int main(int argc, char *argv[]){
@@ -376,17 +558,18 @@ int main(int argc, char *argv[]){
     }
 
     listen_fd = setup_socket();
-    
+
+    if(listen_fd < 0){
+        fprintf(stderr, "Impossibile creare le socket di ascolto! \n");
+        return 1;
+    }
+
     struct pollfd fd[2] = {0};
     fd[0].fd = sig_pipe[0];
     fd[0].events = POLLIN;
     fd[1].fd = listen_fd;
     fd[1].events = POLLIN;
 
-    if(listen_fd < 0){
-        fprintf(stderr, "Impossibile creare le socket di ascolto! \n");
-        return 1;
-    }
 
     while(1){
         int ret = poll(fd, 2, -1);
@@ -402,6 +585,9 @@ int main(int argc, char *argv[]){
           char buf[64];
           while (read(fd[0].fd, buf, sizeof(buf)) > 0) {}
              reap_children();
+        }
+        if(fd[1].revents & POLLIN){
+            handle_clients();
         }
     }
     if(log_file) fclose(log_file);
