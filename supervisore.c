@@ -47,6 +47,11 @@ int num_services = 0;
 FILE *log_file = NULL;
 
 int sig_pipe[2] = {-1, -1}; // [0]=read, [1]=write
+const int  SHUTDOWN_TIMEOUT_SEC = 5;
+volatile sig_atomic_t sigterm_received = 0;
+int shutting_down = 0;
+int sigkill_sent = 0;
+struct timespec shutdown_deadline = {0, 0};
 
 int log_message(const char *fmt, ...){
     time_t now = time(NULL);
@@ -73,7 +78,6 @@ int log_message(const char *fmt, ...){
     printf("\n");
     fflush(stdout);
 
-    
     if(log_file){
         fprintf(log_file, "[%s] ", time_buf);
         vfprintf(log_file, fmt, args_copy);
@@ -86,7 +90,7 @@ int log_message(const char *fmt, ...){
     return 0;
 }
 
-void set_nonblock_cloexec(int fd) {
+void set_nonblock_cloexec(int fd){
     int flags = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     flags = fcntl(fd, F_GETFD, 0);
@@ -94,9 +98,21 @@ void set_nonblock_cloexec(int fd) {
 }
 
 void sigchld_handler(int sig) {
+    (void)sig;
     int saved_errno = errno;
     char c = 'C';
     write(sig_pipe[1], &c, 1); // ignora errori (pipe piena)
+    errno = saved_errno;
+}
+
+void sigterm_handler(int sig) {
+    (void)sig;
+    int saved_errno = errno;
+    sigterm_received = 1;
+    if (sig_pipe[1] >= 0) {
+        char c = 'T';
+        write(sig_pipe[1], &c, 1); // ignora errori (pipe piena)
+    }
     errno = saved_errno;
 }
 
@@ -117,6 +133,8 @@ int start_service(struct Service *s){
     }else if(pid == 0){  //nel figlio
         signal(SIGCHLD, SIG_DFL);
         signal(SIGPIPE, SIG_DFL); // Ripristina SIGPIPE a default
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
         execvp(s->argv[0], s->argv);
         perror("execvp failed");
         _exit(127);
@@ -147,6 +165,9 @@ void reap_children() {
                 // Reset stato
                 services[i].pid = -1;
                 services[i].state = STATE_STOPPED;
+                if(shutting_down){
+                    break;
+                }
                 // Policy di riavvio
                 // Priorità: restart manuale -> stop manuale -> policy automatica
                 int errore = (WIFSIGNALED(status) || (WIFEXITED(status) && WEXITSTATUS(status) != 0));
@@ -504,6 +525,48 @@ void handle_clients(){
     }
 }
 
+int count_running(){
+    int count = 0;
+    for(int i = 0; i < num_services; i++){
+        if(services[i].state == STATE_RUNNING){
+            count++;
+        }
+    }
+    return count;
+}
+
+long long ms_until_deadline() {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long long ms = (shutdown_deadline.tv_sec - now.tv_sec) * 1000LL +
+                   (shutdown_deadline.tv_nsec - now.tv_nsec) / 1000000LL;
+    return ms < 0 ? 0 : ms;
+}
+
+void begin_shutdown(){
+    if(shutting_down == 1){
+        return;
+    }
+    shutting_down = 1;
+    sigkill_sent = 0;
+    log_message("[SHUTDOWN] Avvio shutdown ordinato (timeout %ds)", SHUTDOWN_TIMEOUT_SEC);
+
+    clock_gettime(CLOCK_MONOTONIC, &shutdown_deadline);
+    shutdown_deadline.tv_sec += SHUTDOWN_TIMEOUT_SEC;
+
+    for(int i = 0; i < num_services; i++){
+        if(services[i].state == STATE_RUNNING && services[i].pid > 0){
+            services[i].manual_stop = 1;
+            services[i].pending_restart = 0;
+            if(kill(services[i].pid, SIGTERM) == 0){
+                log_message("[SHUTDOWN] Inviato SIGTERM a %s (PID %d)", services[i].name, services[i].pid);
+            }else if(errno != ESRCH){
+                log_message("[ERRORE] kill(SIGTERM) a %s (PID %d) fallito: %s", services[i].name, services[i].pid, strerror(errno));
+            }
+        }
+    }
+}
+
 int main(int argc, char *argv[]){
     if (argc < 2){
         fprintf(stderr, "Uso: %s <percorso_config>\n", argv[0]);
@@ -514,6 +577,24 @@ int main(int argc, char *argv[]){
     // struct sigaction sa_pipe = {0};
     // sa_pipe.sa_handler = SIG_IGN;
     // sigaction(SIGPIPE, &sa_pipe, NULL);
+
+    struct sigaction sc;
+    memset(&sc, 0, sizeof(sc));
+
+    sc.sa_handler = sigterm_handler;
+    sigemptyset(&sc.sa_mask);
+    sigaddset(&sc.sa_mask, SIGCHLD); // opzionale: maschera SIGCHLD durante il gestore
+    sc.sa_flags = SA_RESTART;
+
+    if(sigaction(SIGTERM, &sc, NULL) < 0){
+        perror("sigaction");
+        return 1;
+    }
+
+    if (sigaction(SIGINT, &sc, NULL) < 0) {
+        perror("sigaction(SIGINT)");
+        return 1;
+    }
 
     // Apri file di log
     log_file = fopen("supervisore.log", "a");
@@ -572,7 +653,16 @@ int main(int argc, char *argv[]){
 
 
     while(1){
-        int ret = poll(fd, 2, -1);
+        int timeout_ms = -1;
+        if(!shutting_down){
+            timeout_ms = -1;
+        }else if(shutting_down && !sigkill_sent){
+            timeout_ms = (int)ms_until_deadline();
+        }else if(shutting_down && sigkill_sent){
+            timeout_ms = 200;
+        }
+
+        int ret = poll(fd, 2, timeout_ms);
         if(ret < 0){
            if(errno == EINTR) {
               continue;
@@ -586,9 +676,36 @@ int main(int argc, char *argv[]){
           while (read(fd[0].fd, buf, sizeof(buf)) > 0) {}
              reap_children();
         }
-        if(fd[1].revents & POLLIN){
+        if(sigterm_received){
+            begin_shutdown();
+        }
+        if(fd[1].revents & POLLIN && !shutting_down){
             handle_clients();
         }
+        if(shutting_down){
+            if(count_running() == 0){
+                break;
+            }else if(!sigkill_sent && ms_until_deadline() <= 0){
+                log_message("Deadline scaduta");
+                for(int i = 0; i < num_services; i++){
+                    if(services[i].state == STATE_RUNNING && services[i].pid > 0){
+                        kill(services[i].pid, SIGKILL);
+                        sigkill_sent = 1;
+                    }
+                }
+            }
+        }
+    }
+    log_message("uscita pulita");
+    if(listen_fd >= 0){
+        close(listen_fd);
+    }
+    unlink(SOCKET_PATH);
+    if(sig_pipe[0] >= 0){
+        close(sig_pipe[0]);
+    }
+    if(sig_pipe[1] >= 0){
+        close(sig_pipe[1]);
     }
     if(log_file) fclose(log_file);
     return 0;
